@@ -53,6 +53,7 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
         'save',
         async function (next, opts: SaveOptions & { metadata?: Record<string, any>, disablePreSaveHook?: boolean }) {
             if (opts?.disablePreSaveHook) return next();
+            try {
             const historyModel = getVersionModel(
                 options && options.collection
                     ? options.collection
@@ -160,12 +161,17 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
             const version = await new historyModel(versionObject);
             await version.save();
             next();
+            } catch (err) {
+                console.error('[mongoose-version-handler] pre-save hook error (non-blocking):', err);
+                next();
+            }
         },
     );
 
     schema.pre('findOneAndUpdate', async function (next) {
         const opts = this.getOptions();
         if (opts?.disablePreSaveHook) return next();
+        try {
         const date = new Date();
         const query = this.getFilter();
         const doc = await this.model.findOne(query);
@@ -197,10 +203,16 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
             this.set(versionDateKey, date);
         }
         next()
+        } catch (err) {
+            console.error('[mongoose-version-handler] pre-findOneAndUpdate hook error (non-blocking):', err);
+            next();
+        }
     })
     schema.post('findOneAndUpdate', async function (this, doc) {
         const opts = this.getOptions();
         if (opts?.disablePreSaveHook) return;
+        if (!doc) return;
+        try {
         const date = new Date();
         const newVersion = doc.toObject();
         delete newVersion['--v'];
@@ -234,6 +246,9 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
 
         const version = await new historyModel(versionObject);
         await version.save();
+        } catch (err) {
+            console.error('[mongoose-version-handler] post-findOneAndUpdate hook error (non-blocking):', err);
+        }
     })
 
 

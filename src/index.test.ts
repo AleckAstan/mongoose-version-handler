@@ -16,13 +16,13 @@ interface TestModel extends Model<TestDocument> {
 
 describe('mongooseVersionHandler Plugin', () => {
 
-    const setupTestModel = (pluginOptions?: any) => {
+    const setupTestModel = (pluginOptions?: any, modelName: string = 'Test') => {
         const testSchema = new Schema<TestDocument>({
             name: {type: String, required: true},
         });
         // Apply the plugin
         testSchema.plugin(mongooseVersionHandler, pluginOptions);
-        return connection.model<TestDocument, TestModel>('Test', testSchema);
+        return connection.model<TestDocument, TestModel>(modelName, testSchema);
     };
 
     let mongoServer: MongoMemoryServer;
@@ -172,4 +172,159 @@ describe('mongooseVersionHandler Plugin', () => {
             expect(updated?.documentVersion).toBe(2);
         });
     })
+
+    describe('getVersion bounds', () => {
+        it('should throw when version number is less than 1', async () => {
+            const doc = new TestModel({name: 'Bounds Doc'});
+            await doc.save();
+            expect(() => doc.getVersion(0)).toThrow(/cannot be smaller than 1/);
+        });
+
+        it('should throw when version number exceeds current version', async () => {
+            const doc = new TestModel({name: 'Bounds Doc High'});
+            await doc.save();
+            expect(() => doc.getVersion(99)).toThrow(/larger than/);
+        });
+    });
+
+    describe('rollback edge cases', () => {
+        it('should rollback through multiple versions sequentially', async () => {
+            const doc = new TestModel({name: 'v1'});
+            await doc.save();
+            doc.name = 'v2';
+            await doc.save();
+            doc.name = 'v3';
+            await doc.save();
+            expect(doc.documentVersion).toBe(3);
+
+            await doc.rollback();
+            let current = await TestModel.findById(doc._id);
+            expect(current?.documentVersion).toBe(2);
+            expect(current?.name).toBe('v2');
+
+            await current!.rollback();
+            current = await TestModel.findById(doc._id);
+            expect(current?.documentVersion).toBe(1);
+            expect(current?.name).toBe('v1');
+        });
+    });
+
+    describe('plugin options', () => {
+        it('should use a custom versionKey', async () => {
+            interface CustomDoc extends Document {
+                name: string;
+                myVersion?: number;
+            }
+            const schema = new Schema<CustomDoc>({name: String});
+            schema.plugin(mongooseVersionHandler, {versionKey: 'myVersion'});
+            const Model = connection.model<CustomDoc>('CustomVK', schema);
+
+            const d = new Model({name: 'custom vk'});
+            await d.save();
+            expect((d as any).myVersion).toBe(1);
+        });
+
+        it('should use a custom collection name for history', async () => {
+            const schema = new Schema({name: String});
+            schema.plugin(mongooseVersionHandler, {collection: 'my_history_coll'});
+            const Model: any = connection.model('CustomColl', schema);
+
+            const d = new Model({name: 'custom coll'});
+            await d.save();
+            const histModel = Model.getHistoryModel();
+            expect(histModel.modelName).toBe('my_history_coll');
+            const hist = await histModel.find({parent: d._id});
+            expect(hist.length).toBe(1);
+        });
+
+        it('should omit date fields when trackDate is false', async () => {
+            const schema = new Schema({name: String});
+            schema.plugin(mongooseVersionHandler, {});
+            const Model: any = connection.model('NoDate', schema);
+
+            const d = new Model({name: 'no date'});
+            await d.save();
+            expect(d.documentVersionDate).toBeUndefined();
+            const histModel = Model.getHistoryModel();
+            const hist = await histModel.findOne({parent: d._id});
+            expect(hist.date).toBeUndefined();
+        });
+    });
+
+    describe('non-blocking error handling', () => {
+        let errSpy: jest.SpyInstance;
+        beforeEach(() => {
+            errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        });
+        afterEach(() => {
+            errSpy.mockRestore();
+        });
+
+        it('pre-save should not block original save when history fails', async () => {
+            const schema = new Schema({name: String});
+            schema.plugin(mongooseVersionHandler, {});
+            const Model: any = connection.model('PreSaveErr', schema);
+
+            const histModel = Model.getHistoryModel();
+            const origSave = histModel.prototype.save;
+            histModel.prototype.save = function () {
+                return Promise.reject(new Error('forced history failure'));
+            };
+
+            const d = new Model({name: 'survive'});
+            await expect(d.save()).resolves.toBeDefined();
+            const found = await Model.findById(d._id);
+            expect(found).not.toBeNull();
+            expect(found.name).toBe('survive');
+            expect(errSpy).toHaveBeenCalled();
+
+            histModel.prototype.save = origSave;
+        });
+
+        it('post-findOneAndUpdate should not block update when history fails', async () => {
+            const schema = new Schema({name: String});
+            schema.plugin(mongooseVersionHandler, {});
+            const Model: any = connection.model('PostFOAUErr', schema);
+
+            const d = new Model({name: 'orig'});
+            await d.save();
+
+            const histModel = Model.getHistoryModel();
+            const origSave = histModel.prototype.save;
+            histModel.prototype.save = function () {
+                return Promise.reject(new Error('forced post failure'));
+            };
+
+            const updated = await Model.findOneAndUpdate({_id: d._id}, {name: 'new'}, {new: true});
+            expect(updated).not.toBeNull();
+            expect(updated.name).toBe('new');
+            expect(errSpy).toHaveBeenCalled();
+
+            histModel.prototype.save = origSave;
+        });
+
+        it('findOneAndUpdate on non-existent doc should resolve to null without error', async () => {
+            const fakeId = new mongoose.Types.ObjectId();
+            const res = await TestModel.findOneAndUpdate({_id: fakeId}, {name: 'never'});
+            expect(res).toBeNull();
+        });
+    });
+
+    describe('disablePreSaveHook on findOneAndUpdate', () => {
+        it('should skip history when disablePreSaveHook is set', async () => {
+            const doc = new TestModel({name: 'fou-skip'});
+            await doc.save();
+            const histModel = TestModel.getHistoryModel();
+            const before = await histModel.countDocuments({parent: doc._id});
+
+            await TestModel.findOneAndUpdate(
+                {_id: doc._id},
+                {name: 'fou-skip-updated'},
+                {disablePreSaveHook: true} as any,
+            );
+
+            const after = await histModel.countDocuments({parent: doc._id});
+            expect(after).toBe(before);
+        });
+    });
 });
