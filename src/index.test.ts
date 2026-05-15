@@ -310,6 +310,53 @@ describe('mongooseVersionHandler Plugin', () => {
         });
     });
 
+    describe('snapshotInterval option', () => {
+        it('should store snapshot on v1 and every K-th version', async () => {
+            const SnapModel = setupTestModel(
+                {snapshotInterval: 3},
+                'SnapModel'
+            );
+            const doc = await new SnapModel({name: 'snap-0'}).save();
+            for (let i = 1; i <= 7; i++) {
+                doc.name = 'snap-' + i;
+                await doc.save();
+            }
+            const hist = SnapModel.getHistoryModel();
+            const records: any[] = await hist
+                .find({parent: doc._id})
+                .sort({version: 1})
+                .lean();
+            expect(records.length).toBe(8);
+            const snapVersions = records
+                .filter(r => r.snapshot)
+                .map(r => r.version);
+            expect(snapVersions).toEqual([1, 3, 6]);
+        });
+
+        it('should reconstruct getVersion via nearest snapshot', async () => {
+            const SnapModel = connection.model<TestDocument, TestModel>('SnapModel');
+            const docs = await SnapModel.find({});
+            const doc = docs[0];
+            const v5 = await doc.getVersion(5);
+            expect(v5.name).toBe('snap-4');
+            const v1 = await doc.getVersion(1);
+            expect(v1.name).toBe('snap-0');
+            const v8 = await doc.getVersion(8);
+            expect(v8.name).toBe('snap-7');
+        });
+
+        it('should still work without snapshotInterval (back-compat)', async () => {
+            const doc = new TestModel({name: 'no-snap-0'});
+            await doc.save();
+            doc.name = 'no-snap-1';
+            await doc.save();
+            const v1 = await doc.getVersion(1);
+            expect(v1.name).toBe('no-snap-0');
+            const v2 = await doc.getVersion(2);
+            expect(v2.name).toBe('no-snap-1');
+        });
+    });
+
     describe('disablePreSaveHook on findOneAndUpdate', () => {
         it('should skip history when disablePreSaveHook is set', async () => {
             const doc = new TestModel({name: 'fou-skip'});

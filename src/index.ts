@@ -14,6 +14,16 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
         options && options.connection ? options.connection : mongoose;
     const trackDate = !!(options && options.trackDate);
     const addDateToDocument = !!(options && options.addDateToDocument);
+    const snapshotInterval: number =
+        options && Number.isInteger(options.snapshotInterval) && options.snapshotInterval > 0
+            ? options.snapshotInterval
+            : 0;
+
+    function shouldSnapshot(version: number): boolean {
+        if (!snapshotInterval) return false;
+        if (version === 1) return true;
+        return version % snapshotInterval === 0;
+    }
 
     function getVersionModel(collectionName: string) {
         if (connection.models[collectionName]) {
@@ -30,7 +40,8 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                     value: mongoose.SchemaTypes.Mixed,
                 },
             ],
-            metadata: mongoose.SchemaTypes.Mixed
+            metadata: mongoose.SchemaTypes.Mixed,
+            snapshot: mongoose.SchemaTypes.Mixed
         };
 
         if (trackDate) {
@@ -38,6 +49,8 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
         }
 
         const ChangeSet = new mongoose.Schema(schemaConfig);
+        ChangeSet.index({parent: 1, version: 1}, {unique: true});
+        ChangeSet.index({parent: 1, version: -1, snapshot: 1});
 
         return connection.model(collectionName, ChangeSet);
     }
@@ -69,7 +82,8 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                 if (trackDate && addDateToDocument) {
                     this[versionDateKey] = date;
                 }
-                const patches = diff({}, this.toObject(), jsonPatchPathConverter);
+                const fullDoc = this.toObject();
+                const patches = diff({}, fullDoc, jsonPatchPathConverter);
 
                 const versionObject: any = {
                     parent: this._id,
@@ -77,6 +91,10 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                     patches: patches,
                     metadata: opts?.metadata
                 };
+
+                if (shouldSnapshot(1)) {
+                    versionObject.snapshot = fullDoc;
+                }
 
                 if (trackDate) {
                     versionObject.date = date;
@@ -113,6 +131,13 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                     metadata: opts?.metadata
                 };
 
+                if (shouldSnapshot(1)) {
+                    creationVersionObject.snapshot = oldDoc;
+                }
+                if (shouldSnapshot(2)) {
+                    updateVersionObject.snapshot = this.toObject();
+                }
+
                 if (trackDate) {
                     creationVersionObject.date = date;
                     updateVersionObject.date = date;
@@ -131,21 +156,16 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
             }
             const newVersion: any = this.toObject();
 
-            const versions: Array<any> = await historyModel
-                .find({parent: this._id})
-                .sort({version: 1})
+            const previousVersion: any = await (this.constructor as any)
+                .findById(this._id)
+                .lean();
 
-            let patches: any = [];
-            for (let i = 0; i < versions.length; i++) {
-                patches = patches.concat(versions[i].patches);
-            }
+            if (!previousVersion) return next();
 
-            const {newDocument: previousVersion} = applyPatch({}, patches);
-
-            delete (previousVersion as any)['--v']
+            delete previousVersion['--v']
             delete newVersion['--v']
 
-            patches = diff(previousVersion, newVersion, jsonPatchPathConverter);
+            const patches: any = diff(previousVersion, newVersion, jsonPatchPathConverter);
 
             const versionObject: any = {
                 parent: newVersion._id,
@@ -153,6 +173,10 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                 patches: patches,
                 metadata: opts?.metadata
             };
+
+            if (shouldSnapshot(newVersion[versionKey])) {
+                versionObject.snapshot = newVersion;
+            }
 
             if (trackDate) {
                 versionObject.date = date;
@@ -177,6 +201,7 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
         const doc = await this.model.findOne(query);
         if (!doc) return next();
         const docPojo = doc.toObject();
+        (this as any)._preUpdateDoc = docPojo;
         const currentVersion: number = (docPojo as any)[versionKey]
         this.set(versionKey, currentVersion ? currentVersion + 1 : 2);
         this.setOptions({new: true})// this option return the result document after update so we can use it in post hook
@@ -192,6 +217,9 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                 patches: patches,
                 metadata: opts?.metadata
             };
+            if (shouldSnapshot(1)) {
+                versionObject.snapshot = docPojo;
+            }
             if (trackDate) {
                 versionObject.date = date;
             }
@@ -219,19 +247,11 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
         const historyModel = getVersionModel(
             doc.collection.name + '_h'
         );
-        const versions: Array<any> = await historyModel
-            .find({parent: doc._id})
-            .sort({version: 1})
-        let patches: any = [];
-        for (let i = 0; i < versions.length; i++) {
-            patches = patches.concat(versions[i].patches);
-        }
+        const previousVersion: any = (this as any)._preUpdateDoc;
+        if (!previousVersion) return;
+        delete previousVersion['--v'];
 
-        const {newDocument: previousVersion} = applyPatch({}, patches);
-
-
-
-        patches = diff(previousVersion, newVersion, jsonPatchPathConverter);
+        const patches: any = diff(previousVersion, newVersion, jsonPatchPathConverter);
 
         const versionObject: any = {
             parent: newVersion._id,
@@ -239,6 +259,10 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
             patches: patches,
             metadata: opts?.metadata
         };
+
+        if (shouldSnapshot(newVersion[versionKey])) {
+            versionObject.snapshot = newVersion;
+        }
 
         if (trackDate) {
             versionObject.date = date;
@@ -269,28 +293,66 @@ const mongooseVersionHandler = (schema: Schema, options: any) => {
                 ? options.collection
                 : this.collection.name + '_h',
         );
-        return historyModel
-            .where('parent')
-            .equals(this._id)
-            .where('version')
-            .lte(versionNumber)
-            .select('patches')
-            .sort({version: 1})
-            .exec()
-            .then(function (results: any) {
-                let patches: any = [];
+        const parentId = this._id;
+        return (async () => {
+            try {
+                const snapshotRec: any = await historyModel
+                    .findOne({
+                        parent: parentId,
+                        version: {$lte: versionNumber},
+                        snapshot: {$exists: true, $ne: null}
+                    })
+                    .sort({version: -1})
+                    .select('version snapshot')
+                    .lean()
+                    .exec();
+
+                if (snapshotRec) {
+                    if (snapshotRec.version === versionNumber) {
+                        return snapshotRec.snapshot;
+                    }
+                    const deltas: any = await historyModel
+                        .find({
+                            parent: parentId,
+                            version: {$gt: snapshotRec.version, $lte: versionNumber}
+                        })
+                        .select('patches')
+                        .sort({version: 1})
+                        .lean()
+                        .exec();
+                    let patches: any[] = [];
+                    for (let i = 0; i < deltas.length; i++) {
+                        patches = patches.concat(deltas[i].patches);
+                    }
+                    const {newDocument} = applyPatch(
+                        JSON.parse(JSON.stringify(snapshotRec.snapshot)),
+                        patches
+                    );
+                    return newDocument;
+                }
+
+                const results: any = await historyModel
+                    .where('parent')
+                    .equals(parentId)
+                    .where('version')
+                    .lte(versionNumber)
+                    .select('patches')
+                    .sort({version: 1})
+                    .lean()
+                    .exec();
+                let patches: any[] = [];
                 for (let i = 0; i < results.length; i++) {
                     patches = patches.concat(results[i].patches);
                 }
                 const {newDocument} = applyPatch({}, patches);
                 return newDocument;
-            })
-            .catch(function (err: any) {
+            } catch (err) {
                 if (cb instanceof Function) {
                     cb(err);
                 }
                 throw err;
-            });
+            }
+        })();
     };
 
     schema.methods.rollback = async function (cb: any) {
